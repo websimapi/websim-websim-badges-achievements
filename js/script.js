@@ -78,7 +78,7 @@ const App = () => {
                 setUser(currentUser);
                 
                 if (currentUser) {
-                    await fetchUserRecord(currentUser.username);
+                    await fetchUserRecord(currentUser.username, currentUser);
                 }
             } catch (e) {
                 console.error("Initialization error:", e);
@@ -90,23 +90,23 @@ const App = () => {
     }, []);
 
     // 2. Fetch User Record from WebsimSocket
-    const fetchUserRecord = async (username) => {
+    const fetchUserRecord = async (username, currentUser) => {
         try {
             // Since we need to update a single row, we filter by username
             const records = await room.collection(COLLECTION_NAME).filter({ username: username }).getList();
             
             if (records && records.length > 0) {
                 setUserRecord(records[0]);
-                checkAutoAchievements(records[0], user); // Check for auto unlocks
+                checkAutoAchievements(records[0], currentUser); // Check for auto unlocks
             } else {
                 // Create initial record if it doesn't exist (only for current user)
-                if (user && user.username === username) {
+                if (currentUser && currentUser.username === username) {
                     const newRecord = await room.collection(COLLECTION_NAME).create({
-                        username: user.username,
+                        username: currentUser.username,
                         achievements: []
                     });
                     setUserRecord(newRecord);
-                    checkAutoAchievements(newRecord, user);
+                    checkAutoAchievements(newRecord, currentUser);
                 }
             }
         } catch (e) {
@@ -115,46 +115,69 @@ const App = () => {
     };
 
     // 3. Achievement Logic
-    const checkAutoAchievements = (record, currentUser) => {
+    const checkAutoAchievements = async (record, currentUser) => {
         if (!currentUser) return;
         
         const earnedIds = new Set(record.achievements.map(a => a.id));
-        
+        const toAward = [];
+
         // Explorer: Always true if they are here
         if (!earnedIds.has('explorer_init')) {
-            awardBadge('explorer_init', record);
+            toAward.push('explorer_init');
         }
 
         // Identity: Check avatar
         if (!earnedIds.has('identity_matrix') && currentUser.avatar_url) {
-            awardBadge('identity_matrix', record);
+            toAward.push('identity_matrix');
         }
 
         // Architect: Check project context
         if (!earnedIds.has('architect_vision')) {
-             // We can check if we are inside a project context using websim.getCurrentProject()
-             // But usually this app is running in one. 
-             // Let's assume true if valid websim environment
-             if (window.websim.getCurrentProject()) {
-                 awardBadge('architect_vision', record);
-             }
+             try {
+                 const proj = await window.websim.getCurrentProject();
+                 if (proj) toAward.push('architect_vision');
+             } catch(e) {}
+        }
+
+        // Void Walker: Check time
+        if (!earnedIds.has('void_walker')) {
+            const hour = new Date().getHours();
+            if (hour >= 0 && hour < 5) {
+                toAward.push('void_walker');
+            }
+        }
+
+        if (toAward.length > 0) {
+            processBadgeQueue(toAward, record);
         }
     };
 
-    const awardBadge = async (achievementId, currentRecord) => {
-        if (processing) return; // Prevent double submission
+    const processBadgeQueue = async (badgeIds, initialRecord) => {
+        let currentRec = initialRecord;
+        for (const id of badgeIds) {
+            const success = await awardBadge(id, currentRec, true);
+            if (success) {
+                await new Promise(r => setTimeout(r, 2000));
+                try {
+                    const latest = await room.collection(COLLECTION_NAME).filter({ id: initialRecord.id }).getList();
+                    if (latest && latest[0]) currentRec = latest[0];
+                } catch(e) { console.error("Error refreshing record", e); }
+            }
+        }
+    };
+
+    const awardBadge = async (achievementId, currentRecord, skipLock = false) => {
+        if (processing && !skipLock) return false;
         
         const achievement = ACHIEVEMENTS.find(a => a.id === achievementId);
-        if (!achievement) return;
+        if (!achievement) return false;
 
-        // Optimistic check
-        if (currentRecord.achievements.some(a => a.id === achievementId)) return;
+        if (currentRecord.achievements.some(a => a.id === achievementId)) return false;
 
         setProcessing(true);
         showToast(`Unlocking: ${achievement.title}...`, 'info');
 
         try {
-            // 1. Generate Badge Image
             const prompt = `A high quality, 3d render, futuristic gamification badge, shiny metal, icon for "${achievement.title}", ${achievement.description}, award style, centered, on dark background, masterpiece, 8k`;
             
             const imageResult = await window.websim.imageGen({
@@ -170,24 +193,28 @@ const App = () => {
                 badge_url: imageResult.url
             };
 
-            // 2. Update Record
-            // Get latest version of record to be safe
             const latestRecords = await room.collection(COLLECTION_NAME).filter({ id: currentRecord.id }).getList();
             const recordToUpdate = latestRecords[0] || currentRecord;
             
+            if (recordToUpdate.achievements.some(a => a.id === achievementId)) {
+                setProcessing(false);
+                return false;
+            }
+
             const updatedAchievements = [...(recordToUpdate.achievements || []), newAchievement];
 
             await room.collection(COLLECTION_NAME).update(recordToUpdate.id, {
                 achievements: updatedAchievements
             });
 
-            // Update local state
             setUserRecord(prev => ({ ...prev, achievements: updatedAchievements }));
             showToast(`Badge Earned: ${achievement.title}!`, 'success');
+            return true;
 
         } catch (e) {
             console.error("Error awarding badge:", e);
             showToast("Failed to generate badge. The ether is cloudy.", 'error');
+            return false;
         } finally {
             setProcessing(false);
         }
@@ -323,7 +350,8 @@ const App = () => {
                     <div className="badge-grid">
                         {myAchievements.length === 0 ? (
                             <div style={{gridColumn: '1/-1', textAlign: 'center', color: 'var(--text-secondary)'}}>
-                                <p>No badges earned yet. Check the "Available" tab!</p>
+                                <p>Scanning for achievements...</p>
+                                <p style={{fontSize: '0.9em', opacity: 0.7}}>Check the "Available" tab to see requirements.</p>
                             </div>
                         ) : (
                             myAchievements.map(badge => (
