@@ -153,7 +153,12 @@ const { useState, useEffect, useRef } = React;
 
 const App = () => {
     const [user, setUser] = useState(null);
+    const userRef = useRef(null);
+    useEffect(() => { userRef.current = user; }, [user]);
+
     const [userRecord, setUserRecord] = useState(null);
+    const userRecordRef = useRef(null);
+    useEffect(() => { userRecordRef.current = userRecord; }, [userRecord]);
     const [activeTab, setActiveTab] = useState('my-badges');
     const [loading, setLoading] = useState(true);
     const [processing, setProcessing] = useState(false); 
@@ -174,6 +179,8 @@ const App = () => {
     // Interaction State
     const [clickCount, setClickCount] = useState(0);
     const konamiRef = useRef([]);
+    const badgeQueueRef = useRef([]);
+    const isProcessingQueue = useRef(false);
 
     // 1. Initial Load & Auth
     useEffect(() => {
@@ -284,41 +291,62 @@ const App = () => {
             }
         });
         
-        if (toAward.length > 0) processBadgeQueue(toAward, record);
+        if (toAward.length > 0) addToQueue(toAward);
     };
 
     // Queue Processor
-    const processBadgeQueue = async (badgeIds, initialRecord) => {
-        let currentRec = initialRecord;
-        // Award one by one to prevent race conditions and allow animation
-        for (const id of badgeIds) {
-            const success = await awardBadge(id, currentRec, true);
-            if (success) {
-                // Wait a bit between awards
-                await new Promise(r => setTimeout(r, 1500));
-                // Refresh record
-                try {
-                    const latest = await room.collection(COLLECTION_NAME).filter({ id: initialRecord.id }).getList();
-                    if (latest && latest[0]) currentRec = latest[0];
-                } catch(e) {}
-            }
-        }
+    const addToQueue = (badgeIds) => {
+        const newIds = badgeIds.filter(id => !badgeQueueRef.current.includes(id));
+        if (newIds.length === 0) return;
+        
+        badgeQueueRef.current = [...badgeQueueRef.current, ...newIds];
+        processQueue();
     };
 
-    const awardBadge = async (achievementId, currentRecord, skipLock = false) => {
-        if ((processing && !skipLock) || !currentRecord) return false;
-        
+    const processQueue = async () => {
+        if (isProcessingQueue.current) return;
+        isProcessingQueue.current = true;
+        setProcessing(true); 
+
+        while (badgeQueueRef.current.length > 0) {
+            const badgeId = badgeQueueRef.current[0];
+            
+            // Fetch fresh record 
+            let currentRecord = null;
+            try {
+                const rec = userRecordRef.current;
+                if (rec && rec.id) {
+                     const recs = await room.collection(COLLECTION_NAME).filter({ id: rec.id }).getList();
+                     currentRecord = recs[0];
+                }
+            } catch (e) { console.error("Queue fetch error", e); }
+
+            if (currentRecord) {
+                 await performAward(badgeId, currentRecord);
+            }
+
+            // Remove processed item
+            badgeQueueRef.current = badgeQueueRef.current.slice(1);
+            
+            // Wait between awards
+            if (badgeQueueRef.current.length > 0) {
+                await new Promise(r => setTimeout(r, 2000));
+            }
+        }
+
+        isProcessingQueue.current = false;
+        setProcessing(false);
+    };
+
+    const performAward = async (achievementId, latestRecord) => {
         const achievement = ACHIEVEMENTS.find(a => a.id === achievementId);
         if (!achievement) return false;
         
-        // Double check ownership
-        if (currentRecord.achievements.some(a => a.id === achievementId)) return false;
+        if (latestRecord.achievements.some(a => a.id === achievementId)) return false;
 
-        setProcessing(true);
         showToast(`Unlocking: ${achievement.title}...`, 'info');
 
         try {
-            // Generate Badge Image
             const prompt = `A 3d render of a gamification badge icon for "${achievement.title}", ${achievement.description}, gold and silver shiny metal, futuristic style, black background, high quality, 4k`;
             
             const imageResult = await window.websim.imageGen({
@@ -334,37 +362,28 @@ const App = () => {
                 badge_url: imageResult.url
             };
 
-            // Fetch fresh record before update to minimize conflict
-            const latestList = await room.collection(COLLECTION_NAME).filter({ id: currentRecord.id }).getList();
-            const latestRecord = latestList[0] || currentRecord;
+            const finalList = await room.collection(COLLECTION_NAME).filter({ id: latestRecord.id }).getList();
+            const finalRecord = finalList[0] || latestRecord;
             
-            if (latestRecord.achievements.some(a => a.id === achievementId)) {
-                setProcessing(false);
-                return false;
-            }
+            if (finalRecord.achievements.some(a => a.id === achievementId)) return false;
 
-            const updatedAchievements = [...(latestRecord.achievements || []), newAchievement];
+            const updatedAchievements = [...(finalRecord.achievements || []), newAchievement];
 
-            await room.collection(COLLECTION_NAME).update(latestRecord.id, {
+            await room.collection(COLLECTION_NAME).update(finalRecord.id, {
                 achievements: updatedAchievements
             });
 
             setUserRecord(prev => ({ ...prev, achievements: updatedAchievements }));
             showToast(`Earned: ${achievement.title}!`, 'success');
             
-            // Re-run auto checks if this was a collection badge trigger
             if (achievement.category !== 'Progression') {
-                 setTimeout(() => runAutoChecks(latestRecord, user), 500);
+                 setTimeout(() => runAutoChecks(finalRecord, userRef.current), 500);
             }
-            
             return true;
-
         } catch (e) {
             console.error("Award error:", e);
             showToast("Failed to forge badge. Try again.", 'error');
             return false;
-        } finally {
-            setProcessing(false);
         }
     };
 
@@ -419,7 +438,7 @@ const App = () => {
             }
 
             if (success) {
-                await awardBadge(badge.id, userRecord, true);
+                addToQueue([badge.id]);
             }
             
         } catch (e) {
@@ -457,7 +476,7 @@ const App = () => {
 
     const triggerHidden = (id) => {
         if (userRecord && !userRecord.achievements.some(a => a.id === id)) {
-            awardBadge(id, userRecord);
+            addToQueue([id]);
         }
     };
 
